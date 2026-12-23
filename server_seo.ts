@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import type { Express, Request, Response } from "express";
 import { registerGrowthSeoRoutes, renderShareBarHtml } from "./server_seo_growth.ts";
 
@@ -1842,16 +1843,86 @@ ${body}
     tgChatUrl: TG_CHAT_URL,
   });
 
-  // SSR Injection for root "/" (works in both production and development!)
+  // SSR Injection for root "/" with bounded in-memory template + HTML + gzip cache
+  const ROOT_CACHE_TTL_MS = 15_000;
+  const TEMPLATE_STAT_TTL_MS = 5_000;
+  const ROOT_CACHE_MAX_ENTRIES = 16;
+  const templateCache = new Map<string, { raw: string; mtimeMs: number; checkedAt: number }>();
+  const rootHtmlCache = new Map<string, { html: Buffer; gzip: Buffer; etag: string; mtimeMs: number; builtAt: number }>();
+
+  const pickTemplatePath = (): string | null => {
+    const now = Date.now();
+    const candidates = ctx.isProd ? [ctx.distIndex, ctx.rootIndex] : [ctx.rootIndex];
+    for (const p of candidates) {
+      const cached = templateCache.get(p);
+      if (cached && now - cached.checkedAt < TEMPLATE_STAT_TTL_MS) {
+        return p;
+      }
+      try {
+        const st = fs.statSync(p);
+        if (!cached || cached.mtimeMs !== st.mtimeMs) {
+          templateCache.set(p, {
+            raw: fs.readFileSync(p, "utf8"),
+            mtimeMs: st.mtimeMs,
+            checkedAt: now,
+          });
+        } else {
+          cached.checkedAt = now;
+        }
+        return p;
+      } catch {
+        templateCache.delete(p);
+      }
+    }
+    return null;
+  };
+
   app.get("/", (req: Request, res: Response, next) => {
-    const templatePath = ctx.isProd && fs.existsSync(ctx.distIndex) ? ctx.distIndex : ctx.rootIndex;
-    if (!fs.existsSync(templatePath)) return next();
+    const templatePath = pickTemplatePath();
+    if (!templatePath) return next();
+    const tpl = templateCache.get(templatePath);
+    if (!tpl) return next();
     try {
-      const raw = fs.readFileSync(templatePath, "utf8");
-      const enhanced = injectIntoIndexHtml(raw, ctx, req);
+      const now = Date.now();
+      const baseUrl = resolveSiteUrl(ctx, req);
+      const cacheKey = `${templatePath}|${baseUrl}`;
+      const skipCache = process.env.NODE_ENV === "test";
+      let entry = skipCache ? undefined : rootHtmlCache.get(cacheKey);
+      if (!entry || entry.mtimeMs !== tpl.mtimeMs || now - entry.builtAt >= ROOT_CACHE_TTL_MS) {
+        const enhanced = injectIntoIndexHtml(tpl.raw, ctx, req);
+        const htmlBuf = Buffer.from(enhanced, "utf8");
+        const gzipBuf = zlib.gzipSync(htmlBuf, { level: 6 });
+        const etag = `W/"${htmlBuf.length.toString(16)}-${crypto.createHash("sha1").update(htmlBuf).digest("hex").slice(0, 12)}"`;
+        entry = { html: htmlBuf, gzip: gzipBuf, etag, mtimeMs: tpl.mtimeMs, builtAt: now };
+        if (!skipCache) {
+          if (rootHtmlCache.size >= ROOT_CACHE_MAX_ENTRIES && !rootHtmlCache.has(cacheKey)) {
+            const oldestKey = rootHtmlCache.keys().next().value;
+            if (oldestKey !== undefined) rootHtmlCache.delete(oldestKey);
+          }
+          rootHtmlCache.set(cacheKey, entry);
+        }
+      }
+
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.setHeader("Cache-Control", "no-cache");
-      return res.send(enhanced);
+      res.setHeader("ETag", entry.etag);
+      res.setHeader("Vary", "Accept-Encoding");
+
+      if (req.headers["if-none-match"] === entry.etag) {
+        return res.status(304).end();
+      }
+
+      const acceptEncoding = String(req.headers["accept-encoding"] || "");
+      const useGzip = /\bgzip\b/i.test(acceptEncoding);
+      const payload = useGzip ? entry.gzip : entry.html;
+      if (useGzip) {
+        res.setHeader("Content-Encoding", "gzip");
+      }
+      res.setHeader("Content-Length", String(payload.length));
+      if (req.method === "HEAD") {
+        return res.status(200).end();
+      }
+      return res.status(200).end(payload);
     } catch (err) {
       console.error("[SEO / inject error]", err);
       return next();

@@ -1152,6 +1152,13 @@ async function refreshCornerLocksState() {
 function safeLsGet(k: any) { try { return localStorage.getItem(k) || ''; } catch { return ''; } }
 function markBooted() {
   window.__RPL_BOOTED__ = true;
+  try {
+    if (typeof (window as any).__RPL_HIDE_SPLASH__ === 'function') {
+      (window as any).__RPL_HIDE_SPLASH__();
+    } else {
+      document.documentElement.classList.remove('js-booting');
+    }
+  } catch {}
   try { sessionStorage.removeItem('rpl_boot_retries'); } catch {}
   if (window.__RPL_BOOT_WATCHDOG__) {
     try { clearTimeout(window.__RPL_BOOT_WATCHDOG__); } catch {}
